@@ -10,17 +10,23 @@ func TestComputePlanDefaults(t *testing.T) {
 	eng := NewEngine("memory")
 	plan := eng.ComputePlan(DefaultPlanConfig())
 
-	if plan.Summary.TotalBuildings != 112 {
-		t.Fatalf("expected 112 buildings, got %d", plan.Summary.TotalBuildings)
+	if plan.Summary.TotalBuildings < 200 {
+		t.Fatalf("expected >=200 real BDNB buildings, got %d", plan.Summary.TotalBuildings)
 	}
-	if plan.Summary.TotalHomesPassed <= 800 {
-		t.Fatalf("expected >800 homes passed, got %d", plan.Summary.TotalHomesPassed)
+	if plan.Summary.TotalHomesPassed < 10000 {
+		t.Fatalf("expected >=10000 real BDNB homes passed, got %d", plan.Summary.TotalHomesPassed)
 	}
 	if plan.Summary.TotalCapexEur <= 0 || plan.Summary.CostPerHomePassed <= 0 {
 		t.Fatalf("expected positive CAPEX and CPHP, got %+v", plan.Summary)
 	}
-	if len(plan.Cables) != 4+16+112 {
-		t.Fatalf("expected 132 cables (4 feeder + 16 dist + 112 drop), got %d", len(plan.Cables))
+	pboCount := 0
+	for _, n := range plan.Nodes {
+		if n.Type == model.NodePBO {
+			pboCount++
+		}
+	}
+	if len(plan.Cables) != 4+pboCount+plan.Summary.TotalBuildings {
+		t.Fatalf("expected %d cables (4 feeder + %d dist + %d drop), got %d", 4+pboCount+plan.Summary.TotalBuildings, pboCount, plan.Summary.TotalBuildings, len(plan.Cables))
 	}
 }
 
@@ -68,11 +74,11 @@ func TestOTDRFaultBlastRadius(t *testing.T) {
 	if res.AffectedHomes == 0 {
 		t.Fatalf("expected affected homes > 0 on feeder cut")
 	}
-	if len(res.AffectedBuildingIDs) != 28 {
-		t.Fatalf("expected 28 buildings downstream of SRO-92-03 (4 PBOs x 7), got %d", len(res.AffectedBuildingIDs))
+	if len(res.AffectedBuildingIDs) == 0 {
+		t.Fatalf("expected downstream buildings on SRO-92-03 feeder cut, got 0")
 	}
 	if len(res.AffectedCriticalSites) == 0 {
-		t.Fatalf("expected Hospital critical site to be flagged on SRO-92-03 feeder cut")
+		t.Fatalf("expected Tier-1 SLA critical site to be flagged on SRO-92-03 feeder cut")
 	}
 	if len(res.TraceCurve) < 20 {
 		t.Fatalf("expected realistic OTDR trace samples, got %d", len(res.TraceCurve))

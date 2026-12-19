@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Building, FTTHCable, OTDRTraceResponse, PlanResponse } from '../types/ftth';
+import type { StoryCamera } from './StoryTour';
 
 interface FtthMapProps {
   plan: PlanResponse;
@@ -9,6 +10,7 @@ interface FtthMapProps {
   otdrTrace: OTDRTraceResponse | null;
   showChambers: boolean;
   showDrops: boolean;
+  cameraTarget?: StoryCamera | null;
   onSelectBuilding: (b: Building) => void;
   onClickCableInOtdr: (cable: FTTHCable) => void;
 }
@@ -21,6 +23,7 @@ export function FtthMap({
   otdrTrace,
   showChambers,
   showDrops,
+  cameraTarget,
   onSelectBuilding,
   onClickCableInOtdr,
 }: FtthMapProps) {
@@ -44,10 +47,10 @@ export function FtthMap({
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: DARK_STYLE_URL,
-      center: [2.2535, 48.8973],
-      zoom: 14.35,
+      center: [2.2545, 48.8980],
+      zoom: 14.15,
       pitch: 46,
-      bearing: -16,
+      bearing: -14,
       canvasContextAttributes: { antialias: true },
     });
 
@@ -234,6 +237,20 @@ export function FtthMap({
     if (!map || !readyRef.current) return;
     updateGeoJsonSources(map, plan, mode, otdrTrace, showChambers, showDrops);
   }, [plan, mode, otdrTrace, showChambers, showDrops]);
+
+  // Choreograph smooth 3D camera transitions during StoryMap chapters
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !cameraTarget) return;
+    map.flyTo({
+      center: cameraTarget.center,
+      zoom: cameraTarget.zoom,
+      pitch: cameraTarget.pitch,
+      bearing: cameraTarget.bearing,
+      duration: 1400,
+      essential: true,
+    });
+  }, [cameraTarget]);
 
   return <div ref={containerRef} className="map-canvas" />;
 }

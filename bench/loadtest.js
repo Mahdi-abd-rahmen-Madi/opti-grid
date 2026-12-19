@@ -27,7 +27,7 @@ export default function () {
   );
   check(planRes, {
     'plan status 200': (r) => r.status === 200,
-    'plan has buildings': (r) => r.json('summary.totalBuildings') === 112,
+    'plan has buildings': (r) => r.json('summary.totalBuildings') >= 200,
   });
 
   const otdrRes = http.post(

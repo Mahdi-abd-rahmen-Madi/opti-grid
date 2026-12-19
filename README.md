@@ -1,6 +1,6 @@
 # OptiGrid — FTTH Rollout Planner, Optical Budget & OTDR Fault OSS
 
-[![CI](https://github.com/Mahdi-abd-rahmen-Madi/optigrid/actions/workflows/ci.yml/badge.svg)](https://github.com/Mahdi-abd-rahmen-Madi/optigrid/actions/workflows/ci.yml)
+[![CI](https://github.com/Mahdi-abd-rahmen-Madi/opti-grid/actions/workflows/ci.yml/badge.svg)](https://github.com/Mahdi-abd-rahmen-Madi/opti-grid/actions/workflows/ci.yml)
 [![Go 1.22+](https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![PostGIS 16](https://img.shields.io/badge/PostGIS-16-336791?logo=postgresql&logoColor=white)](https://postgis.net/)
 [![MapLibre GL 5](https://img.shields.io/badge/MapLibre_GL-5.1-396CB2?logo=maplibre&logoColor=white)](https://maplibre.org/)
@@ -22,8 +22,13 @@ FTTH rollout and telecom operations teams rely on two tightly coupled spatial wo
 
 ## Key Capabilities
 
+- **Guided 6-Chapter StoryMap (`StoryTour.tsx`):** Auto-playing 3D camera choreography walking through the real French open datasets, NRO→SRO street-graph routing, GPON `1:64` optical stress testing, OTDR break pinpointing, and Tier-1 SLA blast radius before unlocking Explorer Mode (`?explore=1` bypasses directly to Explorer Mode).
 - **Mode 1 — FTTH Planner & BOQ (`1`):**
-  - Street-graph Dijkstra routing across **Courbevoie / La Défense (Zone 92026)** — 1 NRO (OLT), 4 SRO street cabinets, 16 PBO drop boxes, 18 Telecom Chambers, 112 extruded 3D buildings (~1,650 Homes Passed).
+  - Real French open-data FTTH district in **Courbevoie (INSEE 92026, Hauts-de-Seine)**:
+    - **Buildings:** **1,850 real Courbevoie buildings** (**289 CSTB BDNB** multi-unit towers with Lambert-93 → WGS84 polygons, BAN addresses, heights, and DPE classes + **1,561 non-overlapping IGN BD TOPO v3** residential/mid-rise footprints) totaling **35,846 real logements (Homes Passed)**.
+    - **NRO (Central Office):** Real Orange *Central téléphonique Courbevoie* (`[2.258637, 48.899164]`) from **MagOSM / OpenStreetMap France WFS** (`magosm:telecom_exchange_point`).
+    - **Road Network:** 3,223-node / 3,731-edge connected street graph from **IGN Géoplateforme BD TOPO v3** (`BDTOPO_V3:troncon_de_route`) powering Dijkstra street-level fiber routing (`1 NRO → 4 SRO/PM → 48 PBO → 1,850 buildings`, 1,902 cables, 24 Telecom Chambers).
+  - Reproducible real-data ingestion pipeline: `cd backend && go run ./cmd/ingest`.
   - Live **GPON Class B+ / C+**, **1:32 vs. 1:64 PLC Splitter**, underground trenching cost (`€/m`), and aerial share tuning.
   - Click any 3D building to inspect its **Optical Link Budget Waterfall** (`OLT TX +3.5 dBm` → fiber attenuation → splitter → fusion splices → APC connectors → `ONT RX` & dB margin).
   - Instant **BOQ & CAPEX / Cost per Home Passed** + 1-click **GraceTHD-inspired JSON export** (`t_noeud`, `t_ptech`, `t_cable`, `t_suf`).

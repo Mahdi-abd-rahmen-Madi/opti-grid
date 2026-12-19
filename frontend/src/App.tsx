@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
+  Compass,
   Cpu,
   Download,
   Layers,
@@ -15,10 +17,17 @@ import { downloadGraceTHD, fetchOTDRTrace, fetchPlan } from './api/optigridClien
 import { FtthMap } from './components/FtthMap';
 import { OpticalWaterfall } from './components/OpticalWaterfall';
 import { OtdrChart } from './components/OtdrChart';
+import { STORY_CHAPTERS, StoryTour, type StoryCamera } from './components/StoryTour';
 import { computeLocalPlan, DEFAULT_CONFIG, traceLocalOTDR } from './engine/localFtthEngine';
 import type { Building, FTTHCable, OTDRTraceResponse, PlanConfig, PlanResponse } from './types/ftth';
 
 export function App() {
+  const [storyActive, setStoryActive] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return new URLSearchParams(window.location.search).get('explore') !== '1';
+  });
+  const [storyChapter, setStoryChapter] = useState<number>(0);
+  const [cameraTarget, setCameraTarget] = useState<StoryCamera | null>(null);
   const [mode, setMode] = useState<'planner' | 'otdr'>('planner');
   const [config, setConfig] = useState<PlanConfig>(DEFAULT_CONFIG);
   const [plan, setPlan] = useState<PlanResponse>(() => computeLocalPlan(DEFAULT_CONFIG));
@@ -63,16 +72,56 @@ export function App() {
     };
   }, [mode, activeCable, otdrDistanceM, config]);
 
+  // Choreograph live map camera, GPON config, and OTDR state per StoryMap chapter
+  useEffect(() => {
+    if (!storyActive) return;
+    const ch = STORY_CHAPTERS[storyChapter] ?? STORY_CHAPTERS[0];
+    setMode(ch.mode);
+    setShowChambers(ch.showChambers);
+    setShowDrops(ch.showDrops);
+    setSelectedBuilding(null);
+    if (ch.configPatch) {
+      setConfig((prev) => ({ ...prev, ...ch.configPatch }));
+    }
+    if (ch.otdrCableId) {
+      setSelectedCableId(ch.otdrCableId);
+    }
+    if (typeof ch.otdrDistanceM === 'number') {
+      setOtdrDistanceM(ch.otdrDistanceM);
+    }
+    setCameraTarget({ ...ch.camera });
+  }, [storyActive, storyChapter]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.key === '1') setMode('planner');
-      else if (e.key === '2') setMode('otdr');
-      else if (e.key === 'Escape') setSelectedBuilding(null);
+      if (storyActive) {
+        if (e.key === 'ArrowRight') {
+          setStoryChapter((i) => (i + 1) % STORY_CHAPTERS.length);
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          setStoryChapter((i) => (i - 1 + STORY_CHAPTERS.length) % STORY_CHAPTERS.length);
+          return;
+        }
+        if (e.key === 'Escape') {
+          setStoryActive(false);
+          return;
+        }
+      }
+      if (e.key === '1') {
+        setStoryActive(false);
+        setMode('planner');
+      } else if (e.key === '2') {
+        setStoryActive(false);
+        setMode('otdr');
+      } else if (e.key === 'Escape') {
+        setSelectedBuilding(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [storyActive]);
 
   const handleClickCableInOtdr = useCallback((cable: FTTHCable) => {
     setSelectedCableId(cable.id);
@@ -96,7 +145,11 @@ export function App() {
         otdrTrace={mode === 'otdr' ? otdrTrace : null}
         showChambers={showChambers}
         showDrops={showDrops}
-        onSelectBuilding={setSelectedBuilding}
+        cameraTarget={cameraTarget}
+        onSelectBuilding={(b) => {
+          if (storyActive) setStoryActive(false);
+          setSelectedBuilding(b);
+        }}
         onClickCableInOtdr={handleClickCableInOtdr}
       />
 
@@ -106,26 +159,28 @@ export function App() {
           <div className="brand-dot" />
           <div>
             <div className="brand-name">OptiGrid</div>
-            <div className="brand-sub">FTTH Rollout &amp; OTDR OSS · Courbevoie 92026</div>
+            <div className="brand-sub">BDNB + MagOSM NRO + IGN · Courbevoie 92026</div>
           </div>
         </div>
 
-        <nav className="mode-switch" aria-label="Workspace mode">
-          <button
-            className={`mode-btn ${mode === 'planner' ? 'active' : ''}`}
-            onClick={() => setMode('planner')}
-          >
-            <Network size={14} />
-            <span>1 · FTTH Planner &amp; BOQ</span>
-          </button>
-          <button
-            className={`mode-btn ${mode === 'otdr' ? 'active-otdr' : ''}`}
-            onClick={() => setMode('otdr')}
-          >
-            <Activity size={14} />
-            <span>2 · OTDR Fault Tracer</span>
-          </button>
-        </nav>
+        {!storyActive && (
+          <nav className="mode-switch" aria-label="Workspace mode">
+            <button
+              className={`mode-btn ${mode === 'planner' ? 'active' : ''}`}
+              onClick={() => setMode('planner')}
+            >
+              <Network size={14} />
+              <span>1 · FTTH Planner &amp; BOQ</span>
+            </button>
+            <button
+              className={`mode-btn ${mode === 'otdr' ? 'active-otdr' : ''}`}
+              onClick={() => setMode('otdr')}
+            >
+              <Activity size={14} />
+              <span>2 · OTDR Fault Tracer</span>
+            </button>
+          </nav>
+        )}
 
         <div className="topbar-right">
           <div className="telemetry-pill" title="Live Spatial Engine Latency">
@@ -133,14 +188,49 @@ export function App() {
             <span>{engineLabel}</span>
             <span className="latency-val">{activeLatency.toFixed(2)} ms</span>
           </div>
-          <button className="export-btn" onClick={() => downloadGraceTHD(plan)}>
-            <Download size={13} />
-            <span>GraceTHD JSON</span>
-          </button>
+          {storyActive ? (
+            <button className="export-btn" onClick={() => setStoryActive(false)}>
+              <Compass size={13} />
+              <span>Explore Live</span>
+            </button>
+          ) : (
+            <>
+              <button
+                className="story-replay-btn"
+                onClick={() => {
+                  setStoryChapter(0);
+                  setStoryActive(true);
+                }}
+                title="Replay 6-chapter guided StoryMap"
+              >
+                <BookOpen size={13} />
+                <span>StoryMap</span>
+              </button>
+              <button className="export-btn" onClick={() => downloadGraceTHD(plan)}>
+                <Download size={13} />
+                <span>GraceTHD JSON</span>
+              </button>
+            </>
+          )}
         </div>
       </header>
 
-      {/* Left Engineering Sidebar */}
+      {/* Guided 6-Chapter StoryMap Overlay */}
+      {storyActive && (
+        <StoryTour
+          chapterIndex={storyChapter}
+          totalBuildings={plan.summary.totalBuildings}
+          totalHomes={plan.summary.totalHomesPassed}
+          totalFiberKm={
+            (plan.summary.totalFeederM + plan.summary.totalDistributionM + plan.summary.totalDropM) / 1000
+          }
+          onChangeChapter={setStoryChapter}
+          onExitStory={() => setStoryActive(false)}
+        />
+      )}
+
+      {/* Left Engineering Sidebar (Explorer Mode) */}
+      {!storyActive && (
       <aside className="sidebar">
         {mode === 'planner' ? (
           <>
@@ -379,9 +469,10 @@ export function App() {
           </label>
         </div>
       </aside>
+      )}
 
       {/* Building Optical Waterfall Inspector */}
-      {selectedBuilding && (
+      {!storyActive && selectedBuilding && (
         <OpticalWaterfall building={selectedBuilding} onClose={() => setSelectedBuilding(null)} />
       )}
 
@@ -407,7 +498,7 @@ export function App() {
       </div>
 
       {/* Subtle hint pill */}
-      {!selectedBuilding && (
+      {!storyActive && !selectedBuilding && (
         <div className="hint-pill">
           <AlertTriangle size={12} />
           <span>

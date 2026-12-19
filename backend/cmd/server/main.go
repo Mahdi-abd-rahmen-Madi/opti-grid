@@ -76,11 +76,11 @@ func main() {
 
 	eng := engine.NewEngine(engineMode)
 	if pgStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		if err := pgStore.SeedPlan(ctx, eng.ComputePlan(engine.DefaultPlanConfig())); err != nil {
 			log.Printf("Warning: PostGIS seed skipped: %v", err)
 		} else {
-			log.Println("Seeded Courbevoie FTTH topology into PostGIS")
+			log.Println("Seeded Courbevoie real BDNB + NRO + IGN FTTH topology into PostGIS")
 		}
 		cancel()
 	}

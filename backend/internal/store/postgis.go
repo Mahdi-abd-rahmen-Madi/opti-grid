@@ -48,6 +48,11 @@ func (s *PostGISStore) SeedPlan(ctx context.Context, plan model.PlanResponse) er
 	}
 	defer tx.Rollback()
 
+	// Reset tables cleanly so updated ingested topologies never leave stale rows behind
+	if _, err := tx.ExecContext(ctx, `TRUNCATE TABLE ftth_buildings, ftth_cables, ftth_chambers, ftth_nodes CASCADE`); err != nil {
+		return err
+	}
+
 	for _, n := range plan.Nodes {
 		var parent any
 		if n.ParentID != "" {
@@ -85,8 +90,27 @@ func (s *PostGISStore) SeedPlan(ctx context.Context, plan model.PlanResponse) er
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ST_GeomFromText($9, 4326))
 			ON CONFLICT (id) DO UPDATE SET
 				fiber_count = EXCLUDED.fiber_count,
-				length_m = EXCLUDED.length_m`,
+				length_m = EXCLUDED.length_m,
+				geom = EXCLUDED.geom`,
 			c.ID, c.Code, string(c.Tier), c.FromNodeID, c.ToNodeID, c.FiberCount, c.DeploymentMode, c.LengthM, wkt,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, b := range plan.Buildings {
+		if len(b.Footprint) < 4 {
+			continue
+		}
+		wkt := polygonWKT(b.Footprint)
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO ftth_buildings (id, name, pbo_id, units, height_m, is_critical, critical_label, optical_loss_db, budget_status, geom)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ST_GeomFromText($10, 4326))
+			ON CONFLICT (id) DO UPDATE SET
+				optical_loss_db = EXCLUDED.optical_loss_db,
+				budget_status = EXCLUDED.budget_status`,
+			b.ID, b.Name, b.PBOID, b.Units, b.HeightM, b.IsCritical, b.CriticalLabel, b.Budget.TotalLoss1310dB, string(b.Budget.Status), wkt,
 		)
 		if err != nil {
 			return err
@@ -122,4 +146,16 @@ func lineStringWKT(coords []model.Coord) string {
 		parts = append(parts, fmt.Sprintf("%.6f %.6f", c[0], c[1]))
 	}
 	return "LINESTRING(" + strings.Join(parts, ", ") + ")"
+}
+
+func polygonWKT(coords []model.Coord) string {
+	ring := coords
+	if len(ring) > 0 && ring[0] != ring[len(ring)-1] {
+		ring = append(append([]model.Coord{}, ring...), ring[0])
+	}
+	parts := make([]string, 0, len(ring))
+	for _, c := range ring {
+		parts = append(parts, fmt.Sprintf("%.6f %.6f", c[0], c[1]))
+	}
+	return "POLYGON((" + strings.Join(parts, ", ") + "))"
 }
