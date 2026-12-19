@@ -9,6 +9,8 @@
 
 > Full-stack **FTTH / GPON engineering & OSS operations platform** built with **Go**, **PostGIS**, **MapLibre GL JS 5**, **React 19**, **Docker**, and **Caddy** — combining automated street-graph fiber design, ITU-T G.984 optical power budget analysis, CAPEX/BOQ estimation, GraceTHD-inspired exports, and real-time **OTDR fiber-cut fault localization & blast-radius tracing**.
 
+![OptiGrid 3D FTTH & OTDR Intelligence](docs/demo.png)
+
 ---
 
 ## Why This Project Exists
