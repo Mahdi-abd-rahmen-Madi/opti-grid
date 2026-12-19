@@ -133,7 +133,7 @@ export function App() {
       ? 'Go + PostGIS'
       : plan.engineMode === 'go-memory'
         ? 'Go Spatial Engine'
-        : 'Static Edge Mirror';
+        : 'Static Edge · BDNB+IGN';
 
   const activeLatency = mode === 'otdr' ? otdrTrace.computeTimeMs : plan.computeTimeMs;
 

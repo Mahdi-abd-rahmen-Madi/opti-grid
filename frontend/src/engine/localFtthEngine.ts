@@ -36,6 +36,47 @@ export const DEFAULT_CONFIG: PlanConfig = {
   connectorCount: 4,
 };
 
+interface StaticBuilding {
+  id: string;
+  name: string;
+  address: string;
+  pboId: string;
+  sroId: string;
+  units: number;
+  heightM: number;
+  isCritical?: boolean;
+  criticalLabel?: string;
+  centroid: Coord;
+  footprint: Coord[];
+}
+
+interface StaticDataset {
+  district: string;
+  nodes: FTTHNode[];
+  chambers: TelecomChamber[];
+  trunkCables: FTTHCable[];
+  buildings: StaticBuilding[];
+}
+
+let cachedDataset: StaticDataset | null = null;
+let loadingPromise: Promise<StaticDataset> | null = null;
+
+export async function ensureStaticDataset(): Promise<StaticDataset> {
+  if (cachedDataset) return cachedDataset;
+  if (!loadingPromise) {
+    loadingPromise = fetch('./data/courbevoie_static.json')
+      .then((res) => {
+        if (!res.ok) throw new Error(`Failed to load static dataset: HTTP ${res.status}`);
+        return res.json() as Promise<StaticDataset>;
+      })
+      .then((ds) => {
+        cachedDataset = ds;
+        return ds;
+      });
+  }
+  return loadingPromise;
+}
+
 export function haversineMeters(a: Coord, b: Coord): number {
   const lon1 = (a[0] * Math.PI) / 180;
   const lat1 = (a[1] * Math.PI) / 180;
@@ -47,14 +88,6 @@ export function haversineMeters(a: Coord, b: Coord): number {
   const sLon = Math.sin(dLon / 2);
   const h = sLat * sLat + Math.cos(lat1) * Math.cos(lat2) * sLon * sLon;
   return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(h));
-}
-
-function polylineLengthM(path: Coord[]): number {
-  let total = 0;
-  for (let i = 1; i < path.length; i++) {
-    total += haversineMeters(path[i - 1], path[i]);
-  }
-  return total;
 }
 
 function interpolateAlongPath(path: Coord[], distanceM: number): Coord {
@@ -76,27 +109,29 @@ function interpolateAlongPath(path: Coord[], distanceM: number): Coord {
 }
 
 function sizeCable(activeFibers: number, sparePct: number): number {
-  const req = Math.ceil(activeFibers * (1 + sparePct / 100));
-  for (const s of [12, 24, 48, 72, 144, 288]) {
-    if (s >= req) return s;
+  const required = Math.ceil(activeFibers * (1 + sparePct / 100));
+  for (const s of [12, 24, 48, 72, 144, 288, 576]) {
+    if (required <= s) return s;
   }
-  return 288;
+  return 576;
 }
 
-function computeBudget(totalDistanceM: number, cfg: PlanConfig): OpticalBudgetBreakdown {
+function computeOpticalBudget(totalDistanceM: number, cfg: PlanConfig): OpticalBudgetBreakdown {
   const distKm = totalDistanceM / 1000;
   const fiber1310 = distKm * ATTEN_1310;
   const fiber1550 = distKm * ATTEN_1550;
-  const splitterLoss = cfg.splitterRatio === '1:64' ? 21.0 : 17.5;
+  const splitterLoss = cfg.splitterRatio === '1:64' ? 20.5 : 17.0;
   const spliceLoss = cfg.spliceCount * SPLICE_LOSS;
   const connectorLoss = cfg.connectorCount * CONNECTOR_LOSS;
+
   const total1310 = fiber1310 + splitterLoss + spliceLoss + connectorLoss;
   const total1550 = fiber1550 + splitterLoss + spliceLoss + connectorLoss;
   const maxAllowed = cfg.gponClass === 'C+' ? 32.0 : 28.0;
   const margin = maxAllowed - total1310;
+
   let status: BudgetStatus = 'PASS';
   if (margin < 0) status = 'FAIL';
-  else if (margin < 2.5) status = 'MARGINAL';
+  else if (margin < 2.0) status = 'MARGINAL';
 
   return {
     totalDistanceKm: round3(distKm),
@@ -115,359 +150,252 @@ function computeBudget(totalDistanceM: number, cfg: PlanConfig): OpticalBudgetBr
   };
 }
 
-// Build deterministic Courbevoie / La Défense dataset mirroring backend/internal/data/courbevoie.go
-interface RoadNode {
-  id: string;
-  name: string;
-  coord: Coord;
-}
-
-const dataset = (() => {
-  const cols = 7;
-  const rows = 5;
-  const baseLon = 2.2425;
-  const baseLat = 48.8925;
-  const stepLon = 0.0036;
-  const stepLat = 0.0024;
-  const avenues = [
-    'Bd de la Mission Marchand',
-    'Av. Léonard de Vinci',
-    'Rue de Bezons',
-    'Av. Marceau',
-    'Rue de Colombes',
-    'Bd Saint-Denis',
-    'Quai du Président Paul Doumer',
-  ];
-  const crossStreets = [
-    "Rue de l'Alma",
-    'Rue Baudin',
-    'Av. de la République',
-    'Rue Victor Hugo',
-    'Av. Gambetta',
-  ];
-
-  const roadNodes: Record<string, RoadNode> = {};
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const id = `R-${r}-${c}`;
-      const jLon = Math.sin((r * 7 + c) * 1.3) * 0.00018;
-      const jLat = Math.cos((c * 5 + r) * 1.1) * 0.00012;
-      roadNodes[id] = {
-        id,
-        name: `${avenues[c]} × ${crossStreets[r]}`,
-        coord: [round6(baseLon + c * stepLon + jLon), round6(baseLat + r * stepLat + jLat)],
-      };
-    }
-  }
-
-  const adj: Record<string, { to: string; weight: number }[]> = {};
-  const addEdge = (a: string, b: string) => {
-    const w = haversineMeters(roadNodes[a].coord, roadNodes[b].coord);
-    (adj[a] ??= []).push({ to: b, weight: w });
-    (adj[b] ??= []).push({ to: a, weight: w });
+export function createEmptyPlan(cfg: PlanConfig): PlanResponse {
+  return {
+    district: 'Courbevoie (INSEE 92026) — Loading Real BDNB + IGN Data...',
+    engineMode: 'static-edge',
+    computeTimeMs: 0,
+    config: cfg,
+    nodes: [],
+    chambers: [],
+    cables: [],
+    buildings: [],
+    boq: [],
+    summary: {
+      totalHomesPassed: 0,
+      totalBuildings: 0,
+      totalFeederM: 0,
+      totalDistributionM: 0,
+      totalDropM: 0,
+      totalFiberKm: 0,
+      passCount: 0,
+      marginalCount: 0,
+      failCount: 0,
+      avgLoss1310Db: 0,
+      maxLoss1310Db: 0,
+      totalCapexEur: 0,
+      costPerHomePassedEur: 0,
+    },
   };
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const cur = `R-${r}-${c}`;
-      if (c + 1 < cols) addEdge(cur, `R-${r}-${c + 1}`);
-      if (r + 1 < rows) addEdge(cur, `R-${r + 1}-${c}`);
-    }
-  }
-
-  const nodes: FTTHNode[] = [
-    { id: 'NRO-IDF-92A', code: 'NRO-92026-A', type: 'NRO', label: 'NRO Courbevoie Central (OLT)', capacityFo: 576, homesServed: 0, coord: roadNodes['R-2-0'].coord, roadNodeId: 'R-2-0' },
-    { id: 'SRO-92-01', code: 'PM-92026-001', type: 'SRO', label: "SRO Faubourg de l'Arche", parentId: 'NRO-IDF-92A', capacityFo: 144, homesServed: 0, coord: roadNodes['R-3-2'].coord, roadNodeId: 'R-3-2' },
-    { id: 'SRO-92-02', code: 'PM-92026-002', type: 'SRO', label: 'SRO Coeur de Ville', parentId: 'NRO-IDF-92A', capacityFo: 144, homesServed: 0, coord: roadNodes['R-1-2'].coord, roadNodeId: 'R-1-2' },
-    { id: 'SRO-92-03', code: 'PM-92026-003', type: 'SRO', label: 'SRO Bécon-les-Bruyères', parentId: 'NRO-IDF-92A', capacityFo: 144, homesServed: 0, coord: roadNodes['R-3-5'].coord, roadNodeId: 'R-3-5' },
-    { id: 'SRO-92-04', code: 'PM-92026-004', type: 'SRO', label: 'SRO Quais de Seine', parentId: 'NRO-IDF-92A', capacityFo: 144, homesServed: 0, coord: roadNodes['R-1-5'].coord, roadNodeId: 'R-1-5' },
-  ];
-
-  const pboSpecs = [
-    { id: 'PBO-01', parentId: 'SRO-92-01', roadId: 'R-4-1', label: 'PBO Arche Nord' },
-    { id: 'PBO-02', parentId: 'SRO-92-01', roadId: 'R-4-2', label: 'PBO Léonard de Vinci' },
-    { id: 'PBO-03', parentId: 'SRO-92-01', roadId: 'R-3-1', label: 'PBO Mission Marchand' },
-    { id: 'PBO-04', parentId: 'SRO-92-01', roadId: 'R-4-3', label: 'PBO Gambetta Ouest' },
-    { id: 'PBO-05', parentId: 'SRO-92-02', roadId: 'R-0-1', label: 'PBO Alma Sud' },
-    { id: 'PBO-06', parentId: 'SRO-92-02', roadId: 'R-0-2', label: 'PBO Défense Est' },
-    { id: 'PBO-07', parentId: 'SRO-92-02', roadId: 'R-1-1', label: 'PBO Baudin Ouest' },
-    { id: 'PBO-08', parentId: 'SRO-92-02', roadId: 'R-2-3', label: 'PBO République Centre' },
-    { id: 'PBO-09', parentId: 'SRO-92-03', roadId: 'R-4-4', label: 'PBO Colombes Nord' },
-    { id: 'PBO-10', parentId: 'SRO-92-03', roadId: 'R-4-5', label: 'PBO Bécon Gare' },
-    { id: 'PBO-11', parentId: 'SRO-92-03', roadId: 'R-4-6', label: 'PBO Saint-Denis Nord' },
-    { id: 'PBO-12', parentId: 'SRO-92-03', roadId: 'R-3-6', label: 'PBO Quai Doumer Nord' },
-    { id: 'PBO-13', parentId: 'SRO-92-04', roadId: 'R-2-4', label: 'PBO Marceau Est' },
-    { id: 'PBO-14', parentId: 'SRO-92-04', roadId: 'R-0-4', label: 'PBO Alma Est' },
-    { id: 'PBO-15', parentId: 'SRO-92-04', roadId: 'R-0-5', label: 'PBO Seine Sud' },
-    { id: 'PBO-16', parentId: 'SRO-92-04', roadId: 'R-1-6', label: 'PBO Quai Doumer Sud' },
-  ];
-
-  pboSpecs.forEach((p, i) => {
-    nodes.push({
-      id: p.id,
-      code: `PBO-92026-${String(i + 1).padStart(3, '0')}`,
-      type: 'PBO',
-      label: p.label,
-      parentId: p.parentId,
-      capacityFo: 12,
-      homesServed: 0,
-      coord: roadNodes[p.roadId].coord,
-      roadNodeId: p.roadId,
-    });
-  });
-
-  const chamberRoadIds = [
-    'R-2-0', 'R-2-1', 'R-2-2', 'R-2-3', 'R-2-4', 'R-2-5', 'R-2-6',
-    'R-3-2', 'R-3-3', 'R-3-4', 'R-3-5',
-    'R-1-2', 'R-1-3', 'R-1-4', 'R-1-5',
-    'R-4-2', 'R-4-5', 'R-0-2',
-  ];
-  const chambers: TelecomChamber[] = chamberRoadIds.map((rid, i) => ({
-    id: `CH-${String(i + 1).padStart(2, '0')}`,
-    code: `CH-92026-${String(i + 1).padStart(3, '0')}`,
-    chamberType: i % 3 === 0 ? 'L3T' : 'L2T',
-    streetName: roadNodes[rid].name,
-    coord: roadNodes[rid].coord,
-  }));
-
-  const buildings: Omit<Building, 'budget' | 'sroId'>[] = [];
-  let bIdx = 0;
-  pboSpecs.forEach((p, pIdx) => {
-    const center = roadNodes[p.roadId].coord;
-    for (let k = 0; k < 7; k++) {
-      bIdx++;
-      const angle = k * ((2 * Math.PI) / 7) + pIdx * 0.35;
-      const rLon = 0.00055 + ((k + pIdx) % 3) * 0.00032;
-      const rLat = 0.00038 + ((k + pIdx) % 3) * 0.00022;
-      const cLon = center[0] + Math.cos(angle) * rLon;
-      const cLat = center[1] + Math.sin(angle) * rLat;
-      const w = 0.00024 + (bIdx % 4) * 0.00005;
-      const h = 0.00016 + (bIdx % 3) * 0.00004;
-      const footprint: Coord[] = [
-        [round6(cLon - w / 2), round6(cLat - h / 2)],
-        [round6(cLon + w / 2), round6(cLat - h / 2)],
-        [round6(cLon + w / 2), round6(cLat + h / 2)],
-        [round6(cLon - w / 2), round6(cLat + h / 2)],
-        [round6(cLon - w / 2), round6(cLat - h / 2)],
-      ];
-      let units = 6 + ((bIdx * 5) % 18);
-      let heightM = 11 + ((bIdx * 7) % 26);
-      let name = `Résidence ${p.label.slice(4)} #${k + 1}`;
-      let isCritical = false;
-      let criticalLabel: string | undefined;
-
-      if (p.id === 'PBO-10' && k === 2) {
-        name = 'Hôpital Franco-Britannique';
-        isCritical = true;
-        criticalLabel = 'Hospital / SLA Tier-1';
-        units = 32;
-        heightM = 28;
-      } else if (p.id === 'PBO-16' && k === 4) {
-        name = '5G Macro Site IDF-924';
-        isCritical = true;
-        criticalLabel = '5G Backhaul Tower / SLA Tier-1';
-        units = 12;
-        heightM = 42;
-      } else if (p.id === 'PBO-02' && k === 1) {
-        name = 'Campus Tech La Défense';
-        isCritical = true;
-        criticalLabel = 'Enterprise Fiber SLA';
-        units = 28;
-        heightM = 36;
-      }
-
-      buildings.push({
-        id: `BLD-${String(bIdx).padStart(3, '0')}`,
-        name,
-        address: `${10 + bIdx * 2} ${roadNodes[p.roadId].name}`,
-        pboId: p.id,
-        units,
-        heightM,
-        isCritical,
-        criticalLabel,
-        centroid: [round6(cLon), round6(cLat)],
-        footprint,
-      });
-    }
-  });
-
-  return { roadNodes, adj, nodes, chambers, buildings };
-})();
-
-function shortestRoadPath(startId: string, endId: string): { path: Coord[]; lengthM: number } {
-  const dist: Record<string, number> = {};
-  const prev: Record<string, string> = {};
-  const visited = new Set<string>();
-  Object.keys(dataset.roadNodes).forEach((id) => {
-    dist[id] = Infinity;
-  });
-  dist[startId] = 0;
-
-  while (true) {
-    let cur = '';
-    let best = Infinity;
-    for (const id of Object.keys(dist)) {
-      if (!visited.has(id) && dist[id] < best) {
-        best = dist[id];
-        cur = id;
-      }
-    }
-    if (!cur || cur === endId) break;
-    visited.add(cur);
-    for (const e of dataset.adj[cur] ?? []) {
-      const nd = best + e.weight;
-      if (nd < dist[e.to]) {
-        dist[e.to] = nd;
-        prev[e.to] = cur;
-      }
-    }
-  }
-
-  const seq: string[] = [];
-  let cur: string | undefined = endId;
-  while (cur) {
-    seq.push(cur);
-    if (cur === startId) break;
-    cur = prev[cur];
-  }
-  seq.reverse();
-  const path = seq.map((id) => dataset.roadNodes[id].coord);
-  return { path, lengthM: polylineLengthM(path) };
 }
 
 export function computeLocalPlan(cfg: PlanConfig): PlanResponse {
+  if (!cachedDataset) return createEmptyPlan(cfg);
+
   const t0 = performance.now();
-  const nodeMap: Record<string, FTTHNode> = {};
-  const nodes = dataset.nodes.map((n) => {
-    const cp = { ...n, splitterRatio: cfg.splitterRatio, homesServed: 0 };
-    nodeMap[cp.id] = cp;
+  const ds = cachedDataset;
+
+  const nodeMap = new Map<string, FTTHNode>();
+  const nodes: FTTHNode[] = ds.nodes.map((n) => {
+    const cp: FTTHNode = {
+      ...n,
+      splitterRatio: n.type === 'SRO' ? cfg.splitterRatio : n.splitterRatio,
+      homesServed: 0,
+    };
+    nodeMap.set(cp.id, cp);
     return cp;
   });
 
+  const homesPerPBO = new Map<string, number>();
+  const homesPerSRO = new Map<string, number>();
   let totalHomes = 0;
-  for (const b of dataset.buildings) {
-    nodeMap[b.pboId].homesServed += b.units;
-    const sroId = nodeMap[b.pboId].parentId!;
-    nodeMap[sroId].homesServed += b.units;
+
+  for (const b of ds.buildings) {
+    homesPerPBO.set(b.pboId, (homesPerPBO.get(b.pboId) ?? 0) + b.units);
+    homesPerSRO.set(b.sroId, (homesPerSRO.get(b.sroId) ?? 0) + b.units);
     totalHomes += b.units;
   }
-  nodeMap['NRO-IDF-92A'].homesServed = totalHomes;
+
+  for (const n of nodes) {
+    if (n.type === 'NRO') n.homesServed = totalHomes;
+    else if (n.type === 'SRO') n.homesServed = homesPerSRO.get(n.id) ?? 0;
+    else if (n.type === 'PBO') n.homesServed = homesPerPBO.get(n.id) ?? 0;
+  }
 
   const cables: FTTHCable[] = [];
-  const nodeDistFromNRO: Record<string, number> = { 'NRO-IDF-92A': 0 };
+  const sroFeederLen = new Map<string, number>();
+  const pboDistLen = new Map<string, number>();
+
   let totalFeederM = 0;
   let totalDistM = 0;
   let totalDropM = 0;
+  let aerialDistCount = 0;
+  let distIdx = 0;
 
-  let fIdx = 0;
-  for (const n of nodes) {
-    if (n.type !== 'SRO') continue;
-    fIdx++;
-    const parent = nodeMap[n.parentId!];
-    const { path, lengthM: rawLen } = shortestRoadPath(parent.roadNodeId, n.roadNodeId);
-    const lengthM = round1(rawLen * 1.12);
-    const activeFibers = Math.max(24, Math.ceil(n.homesServed / 8));
-    cables.push({
-      id: `CAB-F-${String(fIdx).padStart(2, '0')}`,
-      code: `F-NRO01-${n.id}`,
-      tier: 'FEEDER',
-      fromNodeId: parent.id,
-      toNodeId: n.id,
-      fiberCount: sizeCable(activeFibers, cfg.spareFiberPct),
-      activeFibers,
-      deploymentMode: 'UNDERGROUND',
-      lengthM,
-      path,
-    });
-    nodeDistFromNRO[n.id] = lengthM;
-    totalFeederM += lengthM;
+  for (const tc of ds.trunkCables) {
+    if (tc.tier === 'FEEDER') {
+      const active = Math.max(12, Math.ceil((homesPerSRO.get(tc.toNodeId) ?? 0) / 8));
+      const fo = sizeCable(active, cfg.spareFiberPct);
+      totalFeederM += tc.lengthM;
+      sroFeederLen.set(tc.toNodeId, tc.lengthM);
+      cables.push({
+        ...tc,
+        fiberCount: fo,
+        activeFibers: active,
+        deploymentMode: 'UNDERGROUND',
+      });
+    } else if (tc.tier === 'DISTRIBUTION') {
+      distIdx++;
+      const active = Math.max(6, Math.ceil((homesPerPBO.get(tc.toNodeId) ?? 0) / 4));
+      const fo = sizeCable(active, cfg.spareFiberPct);
+      const isAerial = (distIdx * 23) % 100 < cfg.aerialSharePct;
+      if (isAerial) aerialDistCount++;
+      totalDistM += tc.lengthM;
+      pboDistLen.set(tc.toNodeId, tc.lengthM);
+      cables.push({
+        ...tc,
+        fiberCount: fo,
+        activeFibers: active,
+        deploymentMode: isAerial ? 'AERIAL' : 'UNDERGROUND',
+      });
+    }
   }
 
-  let dIdx = 0;
-  for (const n of nodes) {
-    if (n.type !== 'PBO') continue;
-    dIdx++;
-    const parent = nodeMap[n.parentId!];
-    const { path, lengthM: rawLen } = shortestRoadPath(parent.roadNodeId, n.roadNodeId);
-    const lengthM = round1(rawLen * 1.1);
-    const activeFibers = Math.max(8, Math.ceil(n.homesServed / 4));
-    const deploymentMode = cfg.aerialSharePct > 0 && ((dIdx * 29) % 100) < cfg.aerialSharePct ? 'AERIAL' : 'UNDERGROUND';
-    cables.push({
-      id: `CAB-D-${String(dIdx).padStart(2, '0')}`,
-      code: `D-${parent.id}-${n.id}`,
-      tier: 'DISTRIBUTION',
-      fromNodeId: parent.id,
-      toNodeId: n.id,
-      fiberCount: sizeCable(activeFibers, cfg.spareFiberPct),
-      activeFibers,
-      deploymentMode,
-      lengthM,
-      path,
-    });
-    nodeDistFromNRO[n.id] = nodeDistFromNRO[parent.id] + lengthM;
-    totalDistM += lengthM;
-  }
-
+  const buildings: Building[] = [];
   let passCount = 0;
   let marginalCount = 0;
   let failCount = 0;
-  let sumLoss = 0;
   let maxLoss = 0;
+  let sumLoss = 0;
+  let dropIdx = 0;
 
-  const buildings: Building[] = dataset.buildings.map((b, i) => {
-    const pbo = nodeMap[b.pboId];
-    const dropLenM = round1(haversineMeters(pbo.coord, b.centroid) * 1.15);
-    totalDropM += dropLenM;
-    const deploymentMode = cfg.aerialSharePct > 0 && ((i * 37) % 100) < cfg.aerialSharePct ? 'AERIAL' : 'UNDERGROUND';
+  for (const bs of ds.buildings) {
+    dropIdx++;
+    const pbo = nodeMap.get(bs.pboId);
+    const pboCoord: Coord = pbo ? pbo.coord : bs.centroid;
+    const dropLen = round1(Math.max(18, haversineMeters(pboCoord, bs.centroid) * 1.15));
+    totalDropM += dropLen;
+
+    const isAerial = (dropIdx * 17) % 100 < cfg.aerialSharePct;
     cables.push({
-      id: `CAB-DR-${String(i + 1).padStart(3, '0')}`,
-      code: `DR-${pbo.id}-${b.id}`,
+      id: `CAB-DR-${String(dropIdx).padStart(4, '0')}`,
+      code: `DR-${bs.pboId}-${bs.id}`,
       tier: 'DROP',
-      fromNodeId: pbo.id,
-      toNodeId: b.id,
-      fiberCount: 12,
-      activeFibers: b.units,
-      deploymentMode,
-      lengthM: dropLenM,
-      path: [pbo.coord, b.centroid],
+      fromNodeId: bs.pboId,
+      toNodeId: bs.id,
+      fiberCount: 4,
+      activeFibers: Math.min(4, Math.max(1, Math.ceil(bs.units / 12))),
+      deploymentMode: isAerial ? 'AERIAL' : 'UNDERGROUND',
+      lengthM: dropLen,
+      path: [pboCoord, bs.centroid],
     });
 
-    const totalOpticalDistM = 3200 + nodeDistFromNRO[pbo.id] + dropLenM;
-    const budget = computeBudget(totalOpticalDistM, cfg);
+    const totalOpticalDistM =
+      (sroFeederLen.get(bs.sroId) ?? 0) + (pboDistLen.get(bs.pboId) ?? 0) + dropLen;
+    const budget = computeOpticalBudget(totalOpticalDistM, cfg);
     if (budget.status === 'PASS') passCount++;
     else if (budget.status === 'MARGINAL') marginalCount++;
     else failCount++;
-    sumLoss += budget.totalLoss1310Db;
     if (budget.totalLoss1310Db > maxLoss) maxLoss = budget.totalLoss1310Db;
+    sumLoss += budget.totalLoss1310Db;
 
-    return {
-      ...b,
-      sroId: pbo.parentId!,
+    buildings.push({
+      id: bs.id,
+      name: bs.name,
+      address: bs.address,
+      pboId: bs.pboId,
+      sroId: bs.sroId,
+      units: bs.units,
+      heightM: bs.heightM,
+      isCritical: Boolean(bs.isCritical),
+      criticalLabel: bs.criticalLabel,
+      centroid: bs.centroid,
+      footprint: bs.footprint,
       budget,
-    };
-  });
-
-  let undergroundM = 0;
-  let aerialM = 0;
-  for (const c of cables) {
-    if (c.deploymentMode === 'AERIAL') aerialM += c.lengthM;
-    else undergroundM += c.lengthM;
+    });
   }
 
+  const aerialM = totalDistM * (aerialDistCount / Math.max(1, distIdx)) + totalDropM * (cfg.aerialSharePct / 100);
+  const undergroundM = Math.max(0, totalFeederM + totalDistM + totalDropM - aerialM);
+  const pboCount = nodes.filter((n) => n.type === 'PBO').length;
+
   const boq: BOQItem[] = [
-    { category: 'Civil Works', item: 'Underground Trenching & HDPE Ducts', quantity: round1(undergroundM), unit: 'm', unitCostEur: cfg.trenchCostPerM, totalCostEur: round2(undergroundM * cfg.trenchCostPerM) },
-    { category: 'Civil Works', item: 'Aerial Pole Attachment & Strand', quantity: round1(aerialM), unit: 'm', unitCostEur: cfg.aerialCostPerM, totalCostEur: round2(aerialM * cfg.aerialCostPerM) },
-    { category: 'Optical Cable', item: 'Feeder Fiber Cable (72F–144F G.652D)', quantity: round1(totalFeederM), unit: 'm', unitCostEur: 4.8, totalCostEur: round2(totalFeederM * 4.8) },
-    { category: 'Optical Cable', item: 'Distribution Fiber Cable (24F–48F G.652D)', quantity: round1(totalDistM), unit: 'm', unitCostEur: 2.4, totalCostEur: round2(totalDistM * 2.4) },
-    { category: 'Optical Cable', item: 'Drop Fiber Cable (12F Indoor/Outdoor)', quantity: round1(totalDropM), unit: 'm', unitCostEur: 1.15, totalCostEur: round2(totalDropM * 1.15) },
-    { category: 'Passive Equipment', item: `SRO Street Cabinets + ${cfg.splitterRatio} PLC Splitters`, quantity: 4, unit: 'unit', unitCostEur: 6500, totalCostEur: 26000 },
-    { category: 'Passive Equipment', item: 'PBO Optical Drop Boxes & Splice Trays', quantity: 16, unit: 'unit', unitCostEur: 380, totalCostEur: 6080 },
-    { category: 'Active OLT', item: `NRO OLT GPON Class ${cfg.gponClass} Line Cards`, quantity: 1, unit: 'chassis', unitCostEur: 18500, totalCostEur: 18500 },
+    {
+      category: 'Civil Works',
+      item: 'Underground Ducting & Micro-Trenching',
+      quantity: round1(undergroundM),
+      unit: 'm',
+      unitCostEur: cfg.trenchCostPerM,
+      totalCostEur: round2(undergroundM * cfg.trenchCostPerM),
+    },
+    {
+      category: 'Civil Works',
+      item: 'Aerial Pole / Facade Attachment',
+      quantity: round1(aerialM),
+      unit: 'm',
+      unitCostEur: cfg.aerialCostPerM,
+      totalCostEur: round2(aerialM * cfg.aerialCostPerM),
+    },
+    {
+      category: 'Optical Cable',
+      item: 'Feeder Optical Cable (72F–288F G.652D)',
+      quantity: round1(totalFeederM),
+      unit: 'm',
+      unitCostEur: 4.8,
+      totalCostEur: round2(totalFeederM * 4.8),
+    },
+    {
+      category: 'Optical Cable',
+      item: 'Distribution Optical Cable (24F–48F G.652D)',
+      quantity: round1(totalDistM),
+      unit: 'm',
+      unitCostEur: 2.35,
+      totalCostEur: round2(totalDistM * 2.35),
+    },
+    {
+      category: 'Optical Cable',
+      item: 'Drop Optical Cable (4F G.657A2)',
+      quantity: round1(totalDropM),
+      unit: 'm',
+      unitCostEur: 0.95,
+      totalCostEur: round2(totalDropM * 0.95),
+    },
+    {
+      category: 'Active & Passive Nodes',
+      item: `NRO OLT Chassis (GPON Class ${cfg.gponClass})`,
+      quantity: 1,
+      unit: 'unit',
+      unitCostEur: cfg.gponClass === 'C+' ? 54000 : 42000,
+      totalCostEur: cfg.gponClass === 'C+' ? 54000 : 42000,
+    },
+    {
+      category: 'Active & Passive Nodes',
+      item: `SRO Street Cabinets + ${cfg.splitterRatio} PLC Splitters`,
+      quantity: 4,
+      unit: 'unit',
+      unitCostEur: 9200,
+      totalCostEur: 36800,
+    },
+    {
+      category: 'Active & Passive Nodes',
+      item: 'PBO Optical Distribution Boxes + Splice Trays',
+      quantity: pboCount,
+      unit: 'unit',
+      unitCostEur: 680,
+      totalCostEur: round2(pboCount * 680),
+    },
+    {
+      category: 'Civil Works',
+      item: 'Telecom Chambers (L2T / L3T) Inspection & Mandrel',
+      quantity: ds.chambers.length,
+      unit: 'unit',
+      unitCostEur: 1450,
+      totalCostEur: round2(ds.chambers.length * 1450),
+    },
   ];
 
-  const totalCapexEur = round2(boq.reduce((s, x) => s + x.totalCostEur, 0));
+  const totalCapex = round2(boq.reduce((acc, item) => acc + item.totalCostEur, 0));
+
   return {
-    district: 'Courbevoie / La Défense — FTTH Zone 92026',
+    district: ds.district,
+    engineMode: 'static-edge',
+    computeTimeMs: round3(performance.now() - t0),
     config: cfg,
+    nodes,
+    chambers: ds.chambers,
+    cables,
+    buildings,
+    boq,
     summary: {
       totalHomesPassed: totalHomes,
       totalBuildings: buildings.length,
@@ -478,52 +406,80 @@ export function computeLocalPlan(cfg: PlanConfig): PlanResponse {
       passCount,
       marginalCount,
       failCount,
-      avgLoss1310Db: round2(sumLoss / buildings.length),
+      avgLoss1310Db: round2(sumLoss / Math.max(1, buildings.length)),
       maxLoss1310Db: round2(maxLoss),
-      totalCapexEur,
-      costPerHomePassedEur: round2(totalCapexEur / totalHomes),
+      totalCapexEur: totalCapex,
+      costPerHomePassedEur: round2(totalCapex / Math.max(1, totalHomes)),
     },
-    boq,
-    nodes,
-    chambers: dataset.chambers,
-    cables,
-    buildings,
-    computeTimeMs: round3(performance.now() - t0),
-    engineMode: 'edge-ts-mirror',
   };
 }
 
 export function traceLocalOTDR(cableId: string, distanceM: number, cfg: PlanConfig): OTDRTraceResponse {
   const t0 = performance.now();
   const plan = computeLocalPlan(cfg);
-  const target = plan.cables.find((c) => c.id === cableId) ?? plan.cables[0];
-  const distM = Math.max(0, Math.min(distanceM, target.lengthM));
-  const faultCoord = interpolateAlongPath(target.path, distM);
+
+  const target =
+    plan.cables.find((c) => c.id === cableId) ??
+    plan.cables.find((c) => c.tier === 'FEEDER') ??
+    plan.cables[0];
+
+  if (!target) {
+    return {
+      engineMode: 'static-edge',
+      computeTimeMs: 0,
+      cableId,
+      cableCode: cableId,
+      cableTier: 'FEEDER',
+      faultDistanceM: 0,
+      totalSpanLengthM: 0,
+      faultCoord: [2.2545, 48.898],
+      nearestChamber: { id: 'CH-01', code: 'CH-92026-01', chamberType: 'L2T', streetName: 'Courbevoie', coord: [2.2545, 48.898] },
+      distanceToChamberM: 0,
+      affectedNodeIds: [],
+      affectedCableIds: [],
+      affectedBuildingIds: [],
+      affectedHomes: 0,
+      affectedCriticalSites: [],
+      protectionRingActive: false,
+      estimatedRepairHours: 0,
+      traceCurve: [],
+    };
+  }
+
+  const clampedDist = Math.max(5, Math.min(distanceM, Math.max(5, target.lengthM - 5)));
+  const faultCoord = interpolateAlongPath(target.path, clampedDist);
 
   let nearestChamber = plan.chambers[0];
-  let minChamberDist = haversineMeters(faultCoord, nearestChamber.coord);
-  for (const ch of plan.chambers.slice(1)) {
+  let bestDist = Infinity;
+  for (const ch of plan.chambers) {
     const d = haversineMeters(faultCoord, ch.coord);
-    if (d < minChamberDist) {
-      minChamberDist = d;
+    if (d < bestDist) {
+      bestDist = d;
       nearestChamber = ch;
     }
   }
 
-  const outgoing: Record<string, FTTHCable[]> = {};
+  // Downstream BFS traversal
+  const outgoing = new Map<string, FTTHCable[]>();
   for (const c of plan.cables) {
-    (outgoing[c.fromNodeId] ??= []).push(c);
+    const arr = outgoing.get(c.fromNodeId) ?? [];
+    arr.push(c);
+    outgoing.set(c.fromNodeId, arr);
   }
 
-  const affectedNodes = new Set<string>([target.toNodeId]);
-  const affectedCables = new Set<string>([target.id]);
-  const queue = [target.toNodeId];
+  const affectedCableSet = new Set<string>([target.id]);
+  const affectedNodeSet = new Set<string>();
+  const queue: string[] = [target.toNodeId];
+  const visited = new Set<string>([target.toNodeId]);
+  affectedNodeSet.add(target.toNodeId);
+
   while (queue.length > 0) {
     const cur = queue.shift()!;
-    for (const c of outgoing[cur] ?? []) {
-      affectedCables.add(c.id);
-      if (!affectedNodes.has(c.toNodeId)) {
-        affectedNodes.add(c.toNodeId);
+    for (const c of outgoing.get(cur) ?? []) {
+      affectedCableSet.add(c.id);
+      if (!visited.has(c.toNodeId)) {
+        visited.add(c.toNodeId);
+        affectedNodeSet.add(c.toNodeId);
         queue.push(c.toNodeId);
       }
     }
@@ -532,74 +488,112 @@ export function traceLocalOTDR(cableId: string, distanceM: number, cfg: PlanConf
   const affectedBuildingIds: string[] = [];
   const affectedCriticalSites: string[] = [];
   let affectedHomes = 0;
+
   for (const b of plan.buildings) {
-    if (affectedNodes.has(b.id) || affectedNodes.has(b.pboId)) {
+    if (affectedNodeSet.has(b.id) || affectedNodeSet.has(b.pboId) || affectedNodeSet.has(b.sroId)) {
       affectedBuildingIds.push(b.id);
       affectedHomes += b.units;
       if (b.isCritical) {
-        affectedCriticalSites.push(`${b.name} (${b.criticalLabel})`);
+        affectedCriticalSites.push(`${b.name} (${b.criticalLabel ?? 'Tier-1 SLA'})`);
       }
     }
   }
 
-  const spanKm = target.lengthM / 1000;
-  const faultKm = distM / 1000;
-  const maxKm = Math.max(spanKm * 1.25, 0.5);
-  const steps = 48;
-  const launchPower = 38.0;
+  const mttr =
+    target.tier === 'FEEDER'
+      ? round1(3.5 + target.fiberCount / 144)
+      : target.tier === 'DISTRIBUTION'
+        ? 2.2
+        : 1.0;
+
+  // Synthetic 1550nm OTDR backscatter curve with Fresnel spike at break
+  const totalKm = Math.max(0.2, (target.lengthM + 180) / 1000);
+  const faultKm = clampedDist / 1000;
+  const steps = 64;
   const traceCurve: OTDRSample[] = [];
+  let spikeInserted = false;
+
   for (let i = 0; i <= steps; i++) {
-    const d = (maxKm * i) / steps;
+    const dKm = (totalKm * i) / steps;
     let powerDb: number;
     let eventLabel: string | undefined;
-    if (i === 0) {
-      powerDb = launchPower + 3.2;
-      eventLabel = 'OLT Launch Connector';
-    } else if (Math.abs(d - faultKm) < (maxKm / steps) * 0.65) {
-      powerDb = launchPower - d * ATTEN_1550 * 4.0 + 5.8;
-      eventLabel = `Fiber Break (${faultKm.toFixed(2)} km)`;
-    } else if (d < faultKm) {
-      powerDb = launchPower - d * ATTEN_1550 * 4.0;
-      if (d > faultKm * 0.48) powerDb -= 0.65;
-      if (target.tier === 'DISTRIBUTION' && d > faultKm * 0.25) powerDb -= 1.2;
+
+    if (dKm < faultKm) {
+      powerDb = 42.0 - dKm * 0.22 - (dKm > faultKm * 0.45 ? 0.12 : 0);
+      if (i === 0) eventLabel = 'OLT Launch';
+    } else if (!spikeInserted) {
+      spikeInserted = true;
+      powerDb = Math.min(46.0, 42.0 - faultKm * 0.22 + 5.8);
+      eventLabel = `Fiber Break (${round2(faultKm)} km)`;
     } else {
-      powerDb = 4.2 + Math.sin(i * 2.7) * 0.6;
+      powerDb = 4.2 + ((i * 7) % 5) * 0.35;
     }
-    traceCurve.push({ distanceKm: round3(d), powerDb: round2(powerDb), eventLabel });
+
+    traceCurve.push({
+      distanceKm: round3(dKm),
+      powerDb: round2(powerDb),
+      eventLabel,
+    });
   }
 
   return {
+    engineMode: 'static-edge',
+    computeTimeMs: round3(performance.now() - t0),
     cableId: target.id,
     cableCode: target.code,
     cableTier: target.tier,
-    faultDistanceM: round1(distM),
+    faultDistanceM: round1(clampedDist),
     totalSpanLengthM: target.lengthM,
     faultCoord,
     nearestChamber,
-    distanceToChamberM: round1(minChamberDist),
-    affectedNodeIds: Array.from(affectedNodes).sort(),
-    affectedCableIds: Array.from(affectedCables).sort(),
+    distanceToChamberM: round1(bestDist),
+    affectedNodeIds: Array.from(affectedNodeSet),
+    affectedCableIds: Array.from(affectedCableSet),
     affectedBuildingIds,
     affectedHomes,
     affectedCriticalSites,
-    protectionRingActive: target.tier === 'FEEDER' && target.id === 'CAB-F-01',
-    estimatedRepairHours: target.tier === 'FEEDER' ? 5.5 : target.tier === 'DISTRIBUTION' ? 3.5 : 2.5,
+    protectionRingActive: target.tier === 'FEEDER' && cfg.gponClass === 'C+',
+    estimatedRepairHours: mttr,
     traceCurve,
-    computeTimeMs: round3(performance.now() - t0),
-    engineMode: 'edge-ts-mirror',
   };
 }
 
 export function buildGraceTHDExport(plan: PlanResponse) {
   return {
-    standard: 'GraceTHD-v2-inspired',
-    district: plan.district,
+    schema: 'GraceTHD-inspired-v2.0',
     crs: 'EPSG:4326',
-    exported_at: new Date().toISOString(),
-    summary: plan.summary,
-    t_noeud: plan.nodes,
-    t_ptech: plan.chambers,
-    t_cable: plan.cables,
-    t_suf: plan.buildings,
+    district: plan.district,
+    generatedAt: new Date().toISOString(),
+    t_noeud: plan.nodes.map((n) => ({
+      nd_code: n.code,
+      nd_type: n.type,
+      nd_parent: n.parentId ?? null,
+      nd_cap_fo: n.capacityFo,
+      geom: { type: 'Point', coordinates: n.coord },
+    })),
+    t_ptech: plan.chambers.map((ch) => ({
+      pt_code: ch.code,
+      pt_type: ch.chamberType,
+      pt_rue: ch.streetName,
+      geom: { type: 'Point', coordinates: ch.coord },
+    })),
+    t_cable: plan.cables.map((c) => ({
+      cb_code: c.code,
+      cb_tier: c.tier,
+      cb_capafo: c.fiberCount,
+      cb_mode: c.deploymentMode,
+      cb_lg_m: c.lengthM,
+      geom: { type: 'LineString', coordinates: c.path },
+    })),
+    t_suf: plan.buildings.map((b) => ({
+      sf_id: b.id,
+      sf_nom: b.name,
+      sf_adresse: b.address,
+      sf_nb_log: b.units,
+      sf_pbo: b.pboId,
+      sf_loss_db: b.budget.totalLoss1310Db,
+      sf_status: b.budget.status,
+      geom: { type: 'Polygon', coordinates: [b.footprint] },
+    })),
   };
 }
