@@ -11,7 +11,7 @@
 
 **Live Demo (GitHub Pages · Zero-Server Real Courbevoie Data):** https://mahdi-abd-rahmen-madi.github.io/opti-grid/
 
-![OptiGrid 3D FTTH & OTDR Intelligence](docs/demo.png)
+![OptiGrid 3D FTTH & OTDR Intelligence](docs/demo.gif)
 
 ---
 
